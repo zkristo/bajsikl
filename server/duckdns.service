@@ -6,4 +6,4 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=ubuntu
-ExecStart=/bin/sh -c 'curl -fsS "https://www.duckdns.org/update?domains=bajsikl&token=$(cat /home/ubuntu/.config/duckdns/token)&ip=" | grep -q OK'
+ExecStart=/bin/sh -c 'printf "url = \"https://www.duckdns.org/update?domains=bajsikl&token=%s&ip=\"\n" "$(cat /home/ubuntu/.config/duckdns/token)" | curl -fsS --max-time 30 -K - | grep -q OK'

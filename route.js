@@ -1,12 +1,10 @@
 // Route planning with our own MOTIS server (see server/): walk + Bajs + ZET/HŽ.
-// Loaded after app.js and uses its map, palette and helpers (esc, formatDistance).
+// Loaded after lib.js and app.js; uses map, palette, places, bajsStations, liveBajsStatus and lib.js helpers.
 
-const MOTIS = 'https://bajsikl.duckdns.org';
-const BAJS_PROVIDER = 'hr-bajs';
 const MAX_DIRECT_SECONDS = 3600; // the 30 min default hides most "Bajs all the way" trips
-const BAJS_SAME_STATION_METERS = 30; // a trip's station position this close to a station is that station
-const BAJS_MAX_WALK_METERS = 1000; // straight line to the first and from the last Bajs station
-const BAJS_RIDES = `${MOTIS}/rides`; // cycle-friendly rides between Bajs stations
+const BAJS_CANDIDATE_COUNT = 3;
+const BAJS_CANDIDATE_SPREAD_METERS = 400;
+const DRAW_PRIORITY = { bus: 0, tram: 1, train: 2, bajs: 3 };
 
 const LEG_ICONS = { walk: '🚶', bajs: '🚲', tram: '🚋', bus: '🚌', train: '🚆' };
 const LEG_LABELS = { tram: 'Tram', bus: 'Bus', train: 'Train' };
@@ -17,16 +15,18 @@ const timeFormat = new Intl.DateTimeFormat('hr-HR', { hour: '2-digit', minute: '
 
 const state = { from: null, to: null }; // from = null means "my location"
 let origin = null; // resolved start point of the current route
-let itineraries = []; // one per distinct route, the soonest; these are drawn on the map
+let itineraries = []; // one per distinct route, the soonest (or selected departure); drawn on the map
 let allItineraries = []; // also later departures of the same routes
 let selected = 0;
 let planCounter = 0;
+let planAbort = null;
 let suggestCounter = 0;
+let suggestAbort = null;
 let suggestions = [];
 let suggestField = null;
+let activeSuggestion = -1;
 let routeBounds = null;
 let sheetCollapsed = false;
-let bajsRidesRequest = null;
 
 // Routes are drawn above the stations. The chosen one lets taps through to them; the
 // grey alternatives below it take taps on their lines (the pane itself lets taps through).
@@ -45,10 +45,18 @@ const RouteBox = L.Control.extend({
     box.hidden = true;
     box.innerHTML = `
       <label class="route-field"><span>From</span><input id="route-from" type="text" placeholder="My location" autocomplete="off" enterkeyhint="search"></label>
-      <button type="button" class="route-close" title="Close">×</button>
+      <button type="button" class="route-close" title="Close" aria-label="Close route planner">×</button>
       <label class="route-field"><span>To</span><input id="route-to" type="text" placeholder="Where to?" autocomplete="off" enterkeyhint="search"></label>
-      <button type="button" class="swap" title="Swap start and destination">⇅</button>
-      <ul class="suggestions" hidden></ul>`;
+      <button type="button" class="swap" title="Swap start and destination" aria-label="Swap start and destination">⇅</button>
+      <div class="route-time">
+        <select id="route-time-mode" aria-label="Departure time option">
+          <option value="now">Leave now</option>
+          <option value="depart">Leave at</option>
+          <option value="arrive">Arrive by</option>
+        </select>
+        <input id="route-time-value" type="datetime-local" aria-label="Date and time" hidden>
+      </div>
+      <ul class="suggestions" role="listbox" hidden></ul>`;
     L.DomEvent.disableClickPropagation(box);
     L.DomEvent.disableScrollPropagation(box);
     return box;
@@ -61,6 +69,7 @@ const SearchControl = L.Control.extend({
     const button = L.DomUtil.create('button', 'map-btn search-btn');
     button.type = 'button';
     button.title = 'Plan a route';
+    button.setAttribute('aria-label', 'Plan a route');
     button.innerHTML = SEARCH_ICON;
     L.DomEvent.disableClickPropagation(button);
     L.DomEvent.on(button, 'click', () => openRouteBox({ focus: true }));
@@ -70,24 +79,80 @@ const SearchControl = L.Control.extend({
 new SearchControl({ position: 'bottomright' }).addTo(map);
 
 const inputs = { from: document.getElementById('route-from'), to: document.getElementById('route-to') };
+const timeModeSelect = document.getElementById('route-time-mode');
+const timeValueInput = document.getElementById('route-time-value');
 const suggestionList = document.querySelector('.route-box .suggestions');
 const sheet = document.getElementById('sheet');
 
+function defaultLocalDateTimeValue() {
+  const date = new Date(Date.now() + 5 * 60000);
+  date.setMinutes(Math.ceil(date.getMinutes() / 5) * 5, 0, 0);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function routeTimeSpec() {
+  const mode = timeModeSelect.value;
+  if (mode === 'now') return { mode: 'now', targetMs: null, arriveBy: false };
+  const parsed = Date.parse(timeValueInput.value);
+  if (!Number.isFinite(parsed)) return { mode: 'now', targetMs: null, arriveBy: false };
+  return { mode, targetMs: parsed, arriveBy: mode === 'arrive' };
+}
+
+timeModeSelect.addEventListener('change', () => {
+  if (timeModeSelect.value === 'now') {
+    timeValueInput.hidden = true;
+  } else {
+    if (!timeValueInput.value) timeValueInput.value = defaultLocalDateTimeValue();
+    timeValueInput.hidden = false;
+  }
+  if (state.to) planRoute();
+});
+
+timeValueInput.addEventListener('change', () => {
+  if (state.to && timeModeSelect.value !== 'now') planRoute();
+});
+
+const suggestTimers = {};
+
 for (const [field, input] of Object.entries(inputs)) {
-  let timer;
   input.addEventListener('input', () => {
-    clearTimeout(timer);
-    if (!input.value.trim()) {
-      state[field] = null;
+    clearTimeout(suggestTimers[field]);
+    const trimmed = input.value.trim();
+    if (state[field] && trimmed !== state[field].name) state[field] = null;
+    if (!trimmed) {
       hideSuggestions();
       if (field === 'to') clearRoute();
       else if (state.to) planRoute();
       return;
     }
-    timer = setTimeout(() => suggest(field, input.value), 300);
+    suggestTimers[field] = setTimeout(() => suggest(field, input.value), 300);
   });
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && suggestField === field && suggestions.length) chooseSuggestion(0);
+  input.addEventListener('keydown', async (e) => {
+    if (e.key === 'Escape') {
+      hideSuggestions();
+      return;
+    }
+    if (e.key === 'ArrowDown' && suggestField === field && suggestions.length) {
+      e.preventDefault();
+      setActiveSuggestion((activeSuggestion + 1) % suggestions.length);
+      return;
+    }
+    if (e.key === 'ArrowUp' && suggestField === field && suggestions.length) {
+      e.preventDefault();
+      setActiveSuggestion(activeSuggestion <= 0 ? suggestions.length - 1 : activeSuggestion - 1);
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (suggestField === field && suggestions.length) {
+        chooseSuggestion(activeSuggestion >= 0 ? activeSuggestion : 0);
+      } else if (input.value.trim().length >= 2) {
+        clearTimeout(suggestTimers[field]);
+        const loaded = await suggest(field, input.value);
+        if (loaded && suggestField === field && suggestions.length) chooseSuggestion(0);
+      }
+    }
   });
   input.addEventListener('blur', hideSuggestions);
 }
@@ -111,11 +176,14 @@ function openRouteBox({ focus = false } = {}) {
   }
 }
 
-// Hide the box and the route; the next search starts from "my location" again.
+// Hide the box and the route; the next search starts from "my location" and "leave now" again.
 function closeRouting() {
   clearRoute();
   state.from = null;
   inputs.from.value = '';
+  timeModeSelect.value = 'now';
+  timeValueInput.value = '';
+  timeValueInput.hidden = true;
   hideSuggestions();
   routeBox.hidden = true;
   map.getContainer().classList.remove('routing');
@@ -123,7 +191,13 @@ function closeRouting() {
 
 async function suggest(field, text) {
   const id = ++suggestCounter;
-  if (text.trim().length < 2) return hideSuggestions();
+  suggestAbort?.abort();
+  if (text.trim().length < 2) {
+    hideSuggestions();
+    return false;
+  }
+  const controller = new AbortController();
+  suggestAbort = controller;
   const center = map.getCenter();
   const params = new URLSearchParams({
     text,
@@ -132,11 +206,13 @@ async function suggest(field, text) {
     numResults: 8,
   });
   try {
-    const results = await fetchJson(`${MOTIS}/api/v1/geocode?${params}`);
-    if (id !== suggestCounter) return;
+    const results = await fetchJson(`${MOTIS}/api/v1/geocode?${params}`, controller.signal);
+    if (id !== suggestCounter) return false;
     showSuggestions(field, results);
+    return true;
   } catch {
     // Suggestions are best effort; the user can keep typing.
+    return false;
   }
 }
 
@@ -149,25 +225,41 @@ function showSuggestions(field, results) {
     return true;
   });
   suggestField = field;
+  activeSuggestion = -1;
   suggestionList.innerHTML = suggestions.length
     ? suggestions.map((r, i) => `
-        <li><button type="button" data-suggestion="${i}">
+        <li><button type="button" role="option" aria-selected="false" data-suggestion="${i}">
           <b>${esc(r.name)}</b> <small>${[PLACE_TYPES[r.type], areaName(r)].filter(Boolean).map(esc).join(' · ')}</small>
         </button></li>`).join('')
     : '<li class="muted">No matches</li>';
   suggestionList.hidden = false;
 }
 
+function setActiveSuggestion(index) {
+  activeSuggestion = index;
+  const buttons = suggestionList.querySelectorAll('[data-suggestion]');
+  buttons.forEach((btn, i) => {
+    const isActive = i === index;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-selected', String(isActive));
+    if (isActive) btn.scrollIntoView({ block: 'nearest' });
+  });
+}
+
 function hideSuggestions() {
   suggestCounter++;
+  suggestAbort?.abort();
+  suggestAbort = null;
   suggestions = [];
   suggestField = null;
+  activeSuggestion = -1;
   suggestionList.hidden = true;
 }
 
 function chooseSuggestion(index) {
   const field = suggestField;
   const r = suggestions[index];
+  if (!field || !r) return;
   hideSuggestions();
   inputs[field].blur();
   setEndpoint(field, { name: r.name, lat: r.lat, lon: r.lon });
@@ -219,11 +311,16 @@ map.on('popupopen', (e) => {
 });
 
 // A long press (right click on a computer) plans a route to that spot, or to the station
-// whose marker is under the finger.
+// whose pin, pill or marker is under the finger (topmost drawn layer first).
 map.on('contextmenu', (e) => {
   map.closePopup();
-  const place = places.find((p) => p.marker._map && map.latLngToContainerPoint(p.latlng).distanceTo(e.containerPoint) <= p.marker.getRadius() + 8);
-  if (place) return setEndpoint('to', { name: place.name, lat: place.lat, lon: place.lon });
+  const candidates = places
+    .filter((p) => p.marker._map && p.marker._containsPoint(e.layerPoint))
+    .sort((a, b) => (DRAW_PRIORITY[b.kind] ?? 0) - (DRAW_PRIORITY[a.kind] ?? 0));
+  if (candidates.length) {
+    const place = candidates[0];
+    return setEndpoint('to', { name: place.name, lat: place.lat, lon: place.lon });
+  }
   setEndpoint('to', { name: 'Point on map', lat: e.latlng.lat, lon: e.latlng.lng });
   nameDroppedPoint(state.to);
 });
@@ -247,6 +344,11 @@ async function nameDroppedPoint(point) {
 
 async function planRoute() {
   const id = ++planCounter;
+  planAbort?.abort();
+  const controller = new AbortController();
+  planAbort = controller;
+  const { signal } = controller;
+
   itineraries = [];
   allItineraries = [];
   selected = 0;
@@ -255,6 +357,10 @@ async function planRoute() {
   fadeStations(false);
   setSheetCollapsed(false);
   showSheet('<p class="muted">Finding routes…</p>');
+
+  const { targetMs, arriveBy } = routeTimeSpec();
+  const futureTrip = Boolean(targetMs && targetMs - Date.now() > BAJS_FUTURE_THRESHOLD_MS);
+
   try {
     const from = state.from || await currentPosition();
     if (id !== planCounter) return;
@@ -270,13 +376,26 @@ async function planRoute() {
       directRentalProviders: BAJS_PROVIDER,
       maxDirectTime: MAX_DIRECT_SECONDS,
     });
-    const [data, bajs, live] = await Promise.all([
-      fetchJson(`${MOTIS}/api/v6/plan?${params}`),
-      bajsItinerary(from, state.to).catch(() => null),
+    if (targetMs) {
+      params.set('time', new Date(targetMs).toISOString());
+      if (arriveBy) params.set('arriveBy', 'true');
+    }
+    const [data, bajsResult, live] = await Promise.all([
+      fetchJson(`${MOTIS}/api/v6/plan?${params}`, signal),
+      bajsItinerary(from, state.to, { targetMs, arriveBy, futureTrip, signal }).catch(() => null),
       liveBajsStatus().catch(() => null),
     ]);
     if (id !== planCounter) return;
-    allItineraries = uniqueByArrival(withOwnBajs([...(data.direct || []), ...(data.itineraries || [])], bajs, from, live));
+    const combined = withOwnBajs(
+      [...(data.direct || []), ...(data.itineraries || [])],
+      bajsResult?.itinerary || null,
+      from,
+      state.to,
+      live,
+      bajsStations,
+      { bestStart: bajsResult?.bestStart, bestEnd: bajsResult?.bestEnd, ignoreCounts: futureTrip },
+    );
+    allItineraries = uniqueByArrival(combined, { arriveBy });
     itineraries = allItineraries.filter((it, i) => allItineraries.findIndex((other) => routeKey(other) === routeKey(it)) === i);
     if (!itineraries.length) {
       return showSheet('<p>No routes found. If the start or destination is off the street network (e.g. in a lake), pick a point on a street.</p>');
@@ -284,98 +403,120 @@ async function planRoute() {
     setSheetCollapsed(true); // the routes are on the map; directions are a swipe up
     selectItinerary(0);
   } catch (err) {
-    if (id === planCounter) showSheet(`<p>${esc(err.message)}</p>`);
+    if (err?.name === 'AbortError' || id !== planCounter) return;
+    showSheet(`<p>${esc(err.message)}</p>`);
   }
 }
 
-// MOTIS's Bajs routing sometimes skips the nearest stations (it walked 7 min past two
-// full ones). So the app plans "walk, Bajs, walk" itself too, always with the nearest
-// station that has a bike at the start and the nearest that takes one back at the end
-// (live counts decide which have). The ride comes from the ride table (cycle-friendly,
-// see server/build_rides.py) and the walks from MOTIS. Null when no such stations are
-// within walking distance.
-async function bajsItinerary(from, to) {
-  const [live, rides] = await Promise.all([liveBajsStatus(), bajsRides()]);
-  const starts = nearbyBajs(from, (status) => status.is_renting && status.num_bikes_available > 0, live);
-  const ends = nearbyBajs(to, (status) => status.is_returning, live);
-  const pair = nearestBajsPair(starts, ends, rides);
-  if (!pair) return null;
-  const { start, end } = pair;
-  const [walkTo, ride, walkFrom] = await Promise.all([
-    directLegs(from, start, 'WALK'),
-    pair.inTable ? tableRide(start, end) : directLegs(start, end, 'BIKE'),
-    directLegs(end, to, 'WALK'),
+// MOTIS's Bajs routing sometimes skips nearby stations and rides along the quickest streets,
+// ignoring cycle tracks. Here we check real walking times to the top 2–3 nearby usable stations
+// at each end (avoiding railway/Sava barriers), then fetch the cycle-friendly ride directly from
+// /rides/<from>/<to>.json (falling back to MOTIS BIKE when unavailable).
+async function bajsItinerary(from, to, { targetMs = null, arriveBy = false, futureTrip = false, signal } = {}) {
+  const live = await liveBajsStatus().catch(() => null);
+  if (!live && !futureTrip) return null;
+
+  const startUsable = (s) => (futureTrip ? (!s || s.is_renting) : Boolean(s && s.is_renting && s.num_bikes_available > 0));
+  const endUsable = (s) => (futureTrip ? (!s || s.is_returning) : Boolean(s && s.is_returning));
+
+  const starts = nearbyBajsStations(from, bajsStations, startUsable, live);
+  const ends = nearbyBajsStations(to, bajsStations, endUsable, live);
+  if (!starts.length || !ends.length) return null;
+
+  const startCandidates = starts
+    .filter((c) => c.meters <= starts[0].meters + BAJS_CANDIDATE_SPREAD_METERS)
+    .slice(0, BAJS_CANDIDATE_COUNT);
+  const endCandidates = ends
+    .filter((c) => c.meters <= ends[0].meters + BAJS_CANDIDATE_SPREAD_METERS)
+    .slice(0, BAJS_CANDIDATE_COUNT);
+
+  const [startWalks, endWalks] = await Promise.all([
+    Promise.all(startCandidates.map((c) => directLegs(from, c.station, 'WALK', signal)
+      .then((legs) => ({ station: c.station, legs, walkSeconds: legs.reduce((sum, l) => sum + l.duration, 0) }))
+      .catch(() => null))),
+    Promise.all(endCandidates.map((c) => directLegs(c.station, to, 'WALK', signal)
+      .then((legs) => ({ station: c.station, legs, walkSeconds: legs.reduce((sum, l) => sum + l.duration, 0) }))
+      .catch(() => null))),
   ]);
-  if (!walkTo.length || !ride.length || !walkFrom.length) return null;
-  const rental = { fromStationName: start.name, toStationName: end.name, rentalUriWeb: start.url };
+
+  const walkStarts = startWalks.filter((w) => w?.legs.length).sort((a, b) => a.walkSeconds - b.walkSeconds);
+  const walkEnds = endWalks.filter((w) => w?.legs.length).sort((a, b) => a.walkSeconds - b.walkSeconds);
+  if (!walkStarts.length || !walkEnds.length) return null;
+
+  let bestStart = walkStarts[0];
+  let bestEnd = walkEnds[0];
+  if (bestStart.station === bestEnd.station) {
+    const altA = walkEnds[1] ? { start: walkStarts[0], end: walkEnds[1], total: walkStarts[0].walkSeconds + walkEnds[1].walkSeconds } : null;
+    const altB = walkStarts[1] ? { start: walkStarts[1], end: walkEnds[0], total: walkStarts[1].walkSeconds + walkEnds[0].walkSeconds } : null;
+    const choice = [altA, altB].filter(Boolean).sort((a, b) => a.total - b.total)[0];
+    if (!choice) return null;
+    bestStart = choice.start;
+    bestEnd = choice.end;
+  }
+
+  const rideResult = await tableOrMotisRide(bestStart.station, bestEnd.station, signal);
+  if (!rideResult.legs.length) return null;
+
+  const rental = { fromStationName: bestStart.station.name, toStationName: bestEnd.station.name, rentalUriWeb: bestStart.station.url };
   const legs = [
-    ...walkTo.map((leg) => ({ ...leg, to: { ...leg.to, name: start.name } })),
-    ...ride.map((leg) => ({ ...leg, mode: 'RENTAL', rental, from: { ...leg.from, name: start.name }, to: { ...leg.to, name: end.name } })),
-    ...walkFrom.map((leg) => ({ ...leg, from: { ...leg.from, name: end.name } })),
+    ...bestStart.legs.map((leg) => ({ ...leg, to: { ...leg.to, name: bestStart.station.name } })),
+    ...rideResult.legs.map((leg) => ({
+      ...leg,
+      mode: 'RENTAL',
+      rental,
+      from: { ...leg.from, name: bestStart.station.name },
+      to: { ...leg.to, name: bestEnd.station.name },
+    })),
+    ...bestEnd.legs.map((leg) => ({ ...leg, from: { ...leg.from, name: bestEnd.station.name } })),
   ];
-  const startTime = Date.now();
-  let time = startTime;
+  const totalSeconds = legs.reduce((sum, leg) => sum + leg.duration, 0);
+  const startMs = arriveBy && targetMs ? targetMs - totalSeconds * 1000 : (targetMs || Date.now());
+  let time = startMs;
   for (const leg of legs) {
     leg.startTime = new Date(time).toISOString();
     time += leg.duration * 1000;
     leg.endTime = new Date(time).toISOString();
   }
-  return { legs, startTime: legs[0].startTime, endTime: legs.at(-1).endTime, duration: (time - startTime) / 1000, transfers: 0, fromTable: pair.inTable };
+  return {
+    itinerary: {
+      legs,
+      startTime: legs[0].startTime,
+      endTime: legs.at(-1).endTime,
+      duration: totalSeconds,
+      transfers: 0,
+      fromTable: rideResult.fromTable,
+      futureEstimate: futureTrip,
+    },
+    bestStart: bestStart.station,
+    bestEnd: bestEnd.station,
+  };
 }
 
-// Usable Bajs stations within walking distance of a point, nearest first, as { station, meters }.
-function nearbyBajs(point, usable, live) {
-  const latlng = L.latLng(point.lat, point.lon);
-  return bajsStations
-    .map((station) => ({ station, meters: latlng.distanceTo(station.latlng) }))
-    .filter(({ station, meters }) => {
-      const status = live.get(station.stationId);
-      return status && usable(status) && meters < BAJS_MAX_WALK_METERS;
-    })
-    .sort((a, b) => a.meters - b.meters);
-}
-
-// The nearest usable station at each end. The ride is the table's when it has this pair,
-// otherwise MOTIS routes it.
-function nearestBajsPair(starts, ends, rides) {
-  const start = starts[0]?.station;
-  const end = ends[0]?.station;
-  if (!start || !end || start === end) return null;
-  return { start, end, inTable: Boolean(rides?.[start.stationId]?.[end.stationId]) };
-}
-
-// Ride table: from station id -> to station id -> [seconds, metres]. Null when unreachable.
-function bajsRides() {
-  bajsRidesRequest ??= fetch(`${BAJS_RIDES}/index.json`)
-    .then((response) => (response.ok ? response.json() : null))
-    .then((data) => data?.rides || null)
-    .catch(() => null)
-    .then((rides) => {
-      if (!rides) bajsRidesRequest = null; // try again with the next route
-      return rides;
-    });
-  return bajsRidesRequest;
-}
-
-// The table's ride between two stations as one leg, shaped like MOTIS's ([] if none).
-async function tableRide(start, end) {
-  try {
-    const ride = await fetchJson(`${BAJS_RIDES}/${start.stationId}/${end.stationId}.json`);
-    return [{
-      mode: 'BIKE',
-      from: { name: start.name, lat: start.lat, lon: start.lon },
-      to: { name: end.name, lat: end.lat, lon: end.lon },
-      duration: ride.seconds,
-      distance: ride.meters,
-      legGeometry: { points: ride.points, precision: ride.precision },
-    }];
-  } catch {
-    return directLegs(start, end, 'BIKE');
+// Fetch the cycle-friendly ride directly (no 830 KB index.json); fall back to MOTIS BIKE on error or > 10 km.
+async function tableOrMotisRide(start, end, signal) {
+  if (beelineMeters(start.lat, start.lon, end.lat, end.lon) <= BAJS_MAX_RIDE_BEELINE_METERS) {
+    try {
+      const ride = await fetchJson(`${BAJS_RIDES}/${encodeURIComponent(start.stationId)}/${encodeURIComponent(end.stationId)}.json`, signal);
+      return {
+        fromTable: true,
+        legs: [{
+          mode: 'BIKE',
+          from: { name: start.name, lat: start.lat, lon: start.lon },
+          to: { name: end.name, lat: end.lat, lon: end.lon },
+          duration: ride.seconds,
+          distance: ride.meters,
+          legGeometry: { points: ride.points, precision: ride.precision },
+        }],
+      };
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+    }
   }
+  return { fromTable: false, legs: await directLegs(start, end, 'BIKE', signal) };
 }
 
 // The legs of the direct trip from one point to another by one mode ([] if none).
-async function directLegs(from, to, mode) {
+async function directLegs(from, to, mode, signal) {
   const params = new URLSearchParams({
     fromPlace: `${from.lat},${from.lon}`,
     toPlace: `${to.lat},${to.lon}`,
@@ -383,58 +524,8 @@ async function directLegs(from, to, mode) {
     transitModes: '', // no public transport: only the direct trip
     maxDirectTime: MAX_DIRECT_SECONDS,
   });
-  const data = await fetchJson(`${MOTIS}/api/v6/plan?${params}`);
+  const data = await fetchJson(`${MOTIS}/api/v6/plan?${params}`, signal);
   return data.direct?.[0]?.legs || [];
-}
-
-// Adds our Bajs trip unless walking is as quick, and drops MOTIS's Bajs trips that it
-// replaces: those that skip a closer station than the one they use, those without public
-// transport when ours rides the cycle-friendly way from the table (MOTIS's look quicker
-// only because they take the streets at 15 km/h), and any that are no quicker than ours.
-function withOwnBajs(found, bajs, from, live) {
-  const usable = found.filter((it) => !skipsCloserBajs(it, from, live));
-  if (!bajs) return usable;
-  const walk = usable.find((it) => it.legs.length === 1 && it.legs[0].mode === 'WALK');
-  if (walk && walk.duration <= bajs.duration) return usable;
-  const usesBajs = (it) => it.legs.some((leg) => leg.mode === 'RENTAL');
-  const usesTransit = (it) => it.legs.some((leg) => leg.mode !== 'RENTAL' && leg.mode !== 'WALK');
-  const replaced = (it) => usesBajs(it) && ((bajs.fromTable && !usesTransit(it)) || it.duration >= bajs.duration);
-  return [bajs, ...usable.filter((it) => !replaced(it))];
-}
-
-// True when a trip picks up or drops off a bike at a station although a closer one has a
-// bike (pick-up) or a free dock (drop-off) for the walk it starts or ends with.
-function skipsCloserBajs(it, from, live) {
-  if (!live) return false; // no live counts: cannot tell
-  const sameStation = (place, station) => L.latLng(place.lat, place.lon).distanceTo(station.latlng) < BAJS_SAME_STATION_METERS;
-  return it.legs.some((leg, i) => {
-    if (leg.mode !== 'RENTAL') return false;
-    const before = it.legs[i - 1];
-    const after = it.legs[i + 1];
-    const walksFrom = i === 0 ? from : before.mode === 'WALK' ? before.from : null;
-    const walksTo = after?.mode === 'WALK' ? after.to : null;
-    const closerStart = walksFrom && nearbyBajs(walksFrom, (status) => status.is_renting && status.num_bikes_available > 0, live)[0];
-    const closerEnd = walksTo && nearbyBajs(walksTo, (status) => status.is_returning, live)[0];
-    return (closerStart && !sameStation(leg.from, closerStart.station)) || (closerEnd && !sameStation(leg.to, closerEnd.station));
-  });
-}
-
-// MOTIS may return the same direct trip twice; sort the rest by arrival time.
-function uniqueByArrival(list) {
-  const seen = new Set();
-  return list
-    .filter((it) => {
-      const key = it.legs.map((leg) => `${leg.mode}:${leg.routeShortName || ''}:${leg.startTime}`).join('|');
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .sort((a, b) => new Date(a.endTime) - new Date(b.endTime));
-}
-
-// The same way there (modes, lines and stops), whatever the time.
-function routeKey(it) {
-  return it.legs.map((leg) => `${leg.mode}:${leg.routeShortName || ''}:${leg.from.name}>${leg.to.name}`).join('|');
 }
 
 function currentPosition() {
@@ -451,6 +542,8 @@ function currentPosition() {
 
 function clearRoute() {
   planCounter++;
+  planAbort?.abort();
+  planAbort = null;
   itineraries = [];
   allItineraries = [];
   state.to = null;
@@ -481,6 +574,15 @@ function showSheet(body, summary = '') {
 
 sheet.addEventListener('click', (e) => {
   if (e.target.closest('.sheet-close')) return closeRouting();
+  const depBtn = e.target.closest('[data-dep-index]');
+  if (depBtn) {
+    const idx = Number(depBtn.dataset.depIndex);
+    if (allItineraries[idx]) {
+      itineraries[selected] = allItineraries[idx];
+      selectItinerary(selected, { fit: false });
+    }
+    return;
+  }
   if (e.target.closest('.sheet-head')) setSheetCollapsed(!sheetCollapsed);
 });
 
@@ -494,6 +596,12 @@ function setSheetCollapsed(collapsed) {
 // Swipe the sheet down to minimise it (from its header, or anywhere once scrolled
 // to the top) and up to bring it back.
 let swipe = null;
+
+function resetSwipe() {
+  sheet.style.transition = '';
+  sheet.style.transform = '';
+  swipe = null;
+}
 
 sheet.addEventListener('touchstart', (e) => {
   swipe = {
@@ -515,12 +623,13 @@ sheet.addEventListener('touchmove', (e) => {
 
 sheet.addEventListener('touchend', () => {
   if (!swipe) return;
-  sheet.style.transition = '';
-  sheet.style.transform = '';
-  if (!sheetCollapsed && swipe.canPull && swipe.dy > 60) setSheetCollapsed(true);
-  else if (sheetCollapsed && swipe.dy < -30) setSheetCollapsed(false);
-  swipe = null;
+  const { canPull, dy } = swipe;
+  resetSwipe();
+  if (!sheetCollapsed && canPull && dy > 60) setSheetCollapsed(true);
+  else if (sheetCollapsed && dy < -30) setSheetCollapsed(false);
 });
+
+sheet.addEventListener('touchcancel', resetSwipe);
 
 // Leaflet's bottom controls (locate, zoom) move up above the sheet.
 new ResizeObserver(() => {
@@ -539,10 +648,16 @@ function selectItinerary(index, { fit = true } = {}) {
 }
 
 function laterHtml(it) {
-  const later = allItineraries.filter((other) => other !== it && routeKey(other) === routeKey(it));
-  return later.length
-    ? `<p class="muted">Same route later: ${later.map((other) => `${formatTime(other.startTime)} → ${formatTime(other.endTime)}`).join(', ')}</p>`
-    : '';
+  const key = routeKey(it);
+  const matches = allItineraries
+    .map((other, index) => ({ other, index }))
+    .filter(({ other }) => routeKey(other) === key);
+  if (matches.length <= 1) return '';
+  const chips = matches.map(({ other, index }) => `
+    <button type="button" class="dep-chip" data-dep-index="${index}" aria-pressed="${other === it}">
+      ${formatTime(other.startTime)} → ${formatTime(other.endTime)}
+    </button>`).join('');
+  return `<div class="later-departures"><div class="later-label">Same route departures</div><div class="chip-row">${chips}</div></div>`;
 }
 
 function optionSummary(it) {
@@ -563,7 +678,7 @@ function legChip(leg) {
 
 function stepsHtml(it) {
   const rows = it.legs
-    .filter((leg) => legKind(leg) !== 'walk' || leg.duration >= 60)
+    .filter((leg) => legKind(leg) !== 'walk' || leg.duration >= 60 || it.legs.length === 1)
     .map((leg) => {
       const kind = legKind(leg);
       return `<li>
@@ -575,9 +690,12 @@ function stepsHtml(it) {
   rows.push(`<li>
     <span class="step-time">${formatTime(it.endTime)}</span>
     <span class="step-icon step-end">⚑</span>
-    <span>Arrive at ${esc(state.to.name)}</span>
+    <span>Arrive at ${esc(state.to?.name || '')}</span>
   </li>`);
-  return `<ol class="steps">${rows.join('')}</ol>`;
+  const note = it.futureEstimate
+    ? '<p class="muted future-note">Bajs bike availability is live only; check the station before leaving.</p>'
+    : '';
+  return `<ol class="steps">${rows.join('')}</ol>${note}`;
 }
 
 function stepText(leg, kind) {
@@ -630,7 +748,7 @@ function drawRoutes({ fit = true } = {}) {
   const bounds = L.latLngBounds([]);
   const paths = itineraries.map((it) => it.legs.map((leg) => ({
     kind: legKind(leg),
-    points: decodePolyline(leg.legGeometry.points, leg.legGeometry.precision),
+    points: leg.legGeometry?.points ? decodePolyline(leg.legGeometry.points, leg.legGeometry.precision) : [],
   })));
 
   paths.forEach((legs, index) => {
@@ -662,17 +780,18 @@ function drawRoutes({ fit = true } = {}) {
   L.circleMarker([first.lat, first.lon], { pane: 'route', interactive: false, radius: 5, color: '#212529', weight: 2, fillColor: '#fff', fillOpacity: 1 }).addTo(routeLayer);
   L.circleMarker([last.lat, last.lon], { pane: 'route', interactive: false, radius: 5, color: '#fff', weight: 2, fillColor: '#212529', fillOpacity: 1 }).addTo(routeLayer);
 
-  routeBounds = bounds;
+  routeBounds = bounds.isValid() ? bounds : null;
   const { paddingTopLeft, paddingBottomRight } = fitPadding();
-  const zoom = fit ? map.getBoundsZoom(bounds, false, paddingTopLeft.add(paddingBottomRight)) : map.getZoom();
+  const zoom = fit && routeBounds ? map.getBoundsZoom(routeBounds, false, paddingTopLeft.add(paddingBottomRight)) : map.getZoom();
   labelPoints(paths, zoom).forEach((point, index) => {
+    if (!point) return;
     // A zero-size icon: the label overflows it, centred by CSS, so no invisible box covers a neighbour.
     const icon = L.divIcon({ className: `route-label${index === selected ? ' selected' : ''}`, html: `<span>${routeLabel(itineraries[index])}</span>`, iconSize: [0, 0] });
     L.marker(point, { icon, title: `Route ${index + 1}`, zIndexOffset: index === selected ? 1000 : 0 })
       .on('click', () => selectItinerary(index, { fit: false }))
       .addTo(routeLayer);
   });
-  if (fit) fitRoute();
+  if (fit && routeBounds) fitRoute();
 }
 
 function routeLabel(it) {
@@ -690,6 +809,7 @@ function labelPoints(paths, zoom) {
   const gap = (p) => Math.min(...placed.map((q) => Math.max(Math.abs(p.x - q.x) / 80, Math.abs(p.y - q.y) / 30)));
   for (const index of [selected, ...paths.keys()].filter((i, n, all) => all.indexOf(i) === n)) {
     const ranked = rankedLabelPoints(paths, index).map((latlng) => ({ latlng, px: map.project(latlng, zoom) }));
+    if (!ranked.length) continue;
     // Routes along the same streets may leave no clear point: then the least crowded one.
     const best = ranked.find(({ px }) => gap(px) >= 1) || ranked.reduce((a, b) => (gap(b.px) > gap(a.px) ? b : a));
     points[index] = best.latlng;
@@ -700,6 +820,7 @@ function labelPoints(paths, zoom) {
 
 function rankedLabelPoints(paths, index) {
   const own = paths[index].flatMap((leg) => leg.points);
+  if (!own.length) return [];
   const others = paths.flatMap((legs, i) => (i === index ? [] : legs.flatMap((leg) => leg.points)));
   const middle = own.slice(Math.floor(own.length * 0.05), Math.ceil(own.length * 0.95));
   const candidates = middle.length ? middle : own;
@@ -724,43 +845,23 @@ document.addEventListener('themechange', () => {
 
 // Fit the routes into the map area left visible by the From/To box and the sheet.
 function fitRoute() {
-  if (routeBounds) map.fitBounds(routeBounds, fitPadding());
+  if (routeBounds?.isValid()) map.fitBounds(routeBounds, fitPadding());
 }
 
 function fitPadding() {
+  const size = map.getSize();
+  const maxY = Math.max(20, Math.floor(size.y * 0.35));
+  const maxX = Math.max(20, Math.floor(size.x * 0.25));
   const top = routeBox.hidden ? 0 : routeBox.offsetHeight + 10;
-  return { paddingTopLeft: L.point(20, top + 20), paddingBottomRight: L.point(70, sheet.offsetHeight + 20) };
+  return {
+    paddingTopLeft: L.point(Math.min(20, maxX), Math.min(top + 20, maxY)),
+    paddingBottomRight: L.point(Math.min(70, maxX), Math.min(sheet.offsetHeight + 20, maxY)),
+  };
 }
 
 // Station dots stay tappable but fade so the route stands out.
 function fadeStations(fade) {
   map.getPane('stations').classList.toggle('faded', fade);
-}
-
-// Google encoded polyline; MOTIS v6 uses precision 6.
-function decodePolyline(encoded, precision) {
-  const factor = 10 ** precision;
-  const points = [];
-  let index = 0;
-  let lat = 0;
-  let lon = 0;
-  while (index < encoded.length) {
-    for (const axis of ['lat', 'lon']) {
-      let result = 0;
-      let shift = 0;
-      let byte;
-      do {
-        byte = encoded.charCodeAt(index++) - 63;
-        result |= (byte & 0x1f) << shift;
-        shift += 5;
-      } while (byte >= 0x20);
-      const delta = result & 1 ? ~(result >> 1) : result >> 1;
-      if (axis === 'lat') lat += delta;
-      else lon += delta;
-    }
-    points.push([lat / factor, lon / factor]);
-  }
-  return points;
 }
 
 // Helpers --------------------------------------------------------------------
@@ -769,17 +870,12 @@ function formatTime(iso) {
   return timeFormat.format(new Date(iso));
 }
 
-function formatDuration(seconds) {
-  const minutes = Math.max(1, Math.round(seconds / 60));
-  if (minutes < 60) return `${minutes} min`;
-  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
-}
-
-async function fetchJson(url) {
+async function fetchJson(url, signal) {
   let response;
   try {
-    response = await fetch(url);
-  } catch {
+    response = await fetch(url, signal ? { signal } : undefined);
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
     throw new Error('Could not reach the route planner. Check your connection.');
   }
   if (!response.ok) throw new Error(`Route planner error (HTTP ${response.status}).`);

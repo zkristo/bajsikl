@@ -224,6 +224,7 @@ def main():
         json_block("tile-packs", json.dumps({"packs": pack_names, "packZoom": PACK_ZOOM})),
         *map(script, js),
         script(read(GLUE / "glue.js")),
+        script(read(ROOT / "lib.js")),
         script(read(ROOT / "app.js")),
         script(read(ROOT / "route.js")),
         "</body>",
