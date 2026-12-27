@@ -1,5 +1,5 @@
 bajsikl.duckdns.org {
-	encode gzip
+	encode zstd gzip
 
 	# Cycle-friendly rides between Bajs stations, written by build_rides.py.
 	handle /rides/* {
@@ -7,6 +7,13 @@ bajsikl.duckdns.org {
 		header Access-Control-Allow-Origin *
 		header Cache-Control "public, max-age=3600"
 		file_server
+	}
+
+	# Short caching for mostly-static lookup endpoints.
+	@cacheable path /api/v1/map/stops /api/v1/geocode
+	handle @cacheable {
+		header Cache-Control "public, max-age=300"
+		reverse_proxy 127.0.0.1:8080
 	}
 
 	handle {

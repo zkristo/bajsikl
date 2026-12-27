@@ -107,6 +107,7 @@ def zet_stops(path):
             tram = sorted(details["lines"].get(GTFS_TRAM, ()), key=line_sort_key)
             bus = sorted(details["lines"].get(GTFS_BUS, ()), key=line_sort_key)
             stops.append({
+                "stopId": s["stop_id"],
                 "name": s["stop_name"],
                 "lat": round_coord(s["stop_lat"]),
                 "lon": round_coord(s["stop_lon"]),
@@ -126,9 +127,15 @@ def train_stations(path, bbox):
         served = served_stops(zf, {GTFS_RAIL})
         stations = []
         for s in read_csv(zf, "stops.txt"):
+            if s["stop_id"] not in served:
+                continue
+            if not float(s["stop_lat"] or 0) or not float(s["stop_lon"] or 0):
+                print(f"  skipping HŽPP station without coordinates: {s['stop_name']} ({s['stop_id']})")
+                continue
             lat, lon = round_coord(s["stop_lat"]), round_coord(s["stop_lon"])
-            if s["stop_id"] in served and min_lat <= lat <= max_lat and min_lon <= lon <= max_lon:
+            if min_lat <= lat <= max_lat and min_lon <= lon <= max_lon:
                 stations.append({
+                    "stopId": s["stop_id"],
                     "name": s["stop_name"],
                     "lat": lat,
                     "lon": lon,
@@ -158,8 +165,16 @@ def bajs_stations(path):
 
 
 def write_json(name, items, sources):
-    out = {"generated": datetime.now(timezone.utc).isoformat(timespec="seconds"), "sources": sources, "items": items}
     path = OUT_DIR / name
+    if path.exists():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if existing.get("items") == items and existing.get("sources") == sources:
+                print(f"  {path} unchanged ({len(items)} items)")
+                return
+        except (OSError, ValueError):
+            pass
+    out = {"generated": datetime.now(timezone.utc).isoformat(timespec="seconds"), "sources": sources, "items": items}
     path.write_text(json.dumps(out, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     print(f"  wrote {path} ({len(items)} items, {path.stat().st_size / 1e3:.0f} kB)")
 

@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check JS syntax
+        run: node --check lib.js app.js route.js tools/artifact/glue.js
+      - name: Run JS unit tests
+        run: node --test tests/lib.test.mjs
+      - name: Check Python syntax
+        run: python3 -m py_compile tools/build_data.py tools/build_artifact.py server/build_rides.py
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Check shell scripts
+        run: bash -n server/update.sh server/update_rides.sh

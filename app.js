@@ -1,13 +1,10 @@
-// Map of ZET/HŽ stops and Bajs bike stations. Station data is static, built by tools/build_data.py;
-// bike counts are live from the Bajs (nextbike) feed.
+// Map of ZET/HŽ stops and Bajs bike stations. Shared constants and pure helpers live in lib.js.
+// Station data starts from static files built by tools/build_data.py; Bajs stations and counts
+// refresh live from the Bajs (nextbike) GBFS feeds.
 
 const ZAGREB_CENTER = [45.8131, 15.9772];
 const NEARBY_BAJS = 3;
 const NEARBY_STOPS = 4;
-const NEAR_METERS = 250;
-const MID_METERS = 500;
-const BAJS_STATUS_URL = 'https://gbfs.nextbike.net/maps/gbfs/v2/nextbike_hd/en/station_status.json';
-const BAJS_STATUS_MAX_AGE = 60000; // the feed refreshes every minute
 
 // Station colours are --tram, --bus, --train and --bajs in style.css, so they follow light/dark mode.
 const ME_COLOR = '#f76707';
@@ -19,7 +16,6 @@ const ZOOM_ALL_STOPS = 16;
 const ZOOM_BUSY_BUSES = 14;
 const ZOOM_TRAMS = 12;
 const BUSY_BUS_SHARE = 0.1; // the busiest tenth of bus stops, by departures
-const SAME_STOP_METERS = 400; // platforms with one name closer than this are one stop
 const MARKER_SIZES = [[16, 15], [14, 12], [0, 7]]; // [from zoom, px]
 const MIN_ICON_SIZE = 12; // smaller markers are plain shapes
 
@@ -78,7 +74,6 @@ const MARKER_ICONS = {
   tram: new Path2D('M8 7h8a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2zM6 12.5h12M9 7l3-3.5L15 7M9 18l-2 3M15 18l2 3'),
   bus: new Path2D('M7 4h10a2 2 0 0 1 2 2v11H5V6a2 2 0 0 1 2-2zM5 11h14M8 17v2.5M16 17v2.5M8.5 14h.01M15.5 14h.01'),
   train: new Path2D('M8 3h8a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3zM5 10h14M9 17l-2.5 4M15 17l2.5 4M9 13.5h.01M15 13.5h.01'),
-  bajs: new Path2D('M2 17.5a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0-7 0M15 17.5a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0-7 0M5.5 17.5 9.5 10h6.5M5.5 17.5h7l3.5-7.5 2.5 7.5M12.5 17.5 9.5 10M16 10l-1-3.5h-2M9.5 10V8M8 8h3'),
 };
 
 const ICONS = {
@@ -88,12 +83,14 @@ const ICONS = {
   sun: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>',
 };
 
+const clockFormat = new Intl.DateTimeFormat('hr-HR', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Zagreb' });
+
 let stops = [];
 let bajsStations = [];
 let bajsStatus = null; // {loaded, stations: Map of station id -> live status}
 let bajsStatusRequest = null;
 let places = []; // stops + Bajs stations, indexed by place.id for the clickable lists
-const palette = {}; // {kind: {fill, ink}} from the CSS colours of the current mode
+const palette = {}; // CSS colours of the current mode for canvas drawing
 
 // Filled in init(); hidden layers are remembered between visits.
 const layers = { bus: L.layerGroup(), tram: L.layerGroup(), train: L.layerGroup(), bajs: L.layerGroup() };
@@ -111,6 +108,19 @@ const stationsRenderer = L.canvas({ pane: 'stations', tolerance: 8 });
 // "My location" sits above the stations but lets taps through to them.
 map.createPane('me').style.zIndex = 420;
 map.getPane('me').style.pointerEvents = 'none';
+
+// Toast notifications --------------------------------------------------------
+
+let noticeTimer = null;
+
+function showNotice(message, durationMs = 6000) {
+  const el = document.getElementById('notice');
+  if (!el) return;
+  el.textContent = String(message);
+  el.hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { el.hidden = true; }, durationMs);
+}
 
 // Base map -------------------------------------------------------------------
 
@@ -154,12 +164,16 @@ function setTheme(value) {
 function updateMapButtons() {
   const dark = theme === 'dark';
   document.documentElement.classList.toggle('dark', dark);
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) themeMeta.setAttribute('content', dark ? '#1f2328' : '#ffffff');
   readPalette();
   for (const place of places) place.marker.redraw();
   document.dispatchEvent(new Event('themechange'));
   const themeButton = document.querySelector('.theme-btn');
-  themeButton.title = dark ? 'Light mode' : 'Dark mode';
-  themeButton.setAttribute('aria-label', themeButton.title);
+  if (themeButton) {
+    themeButton.title = dark ? 'Light mode' : 'Dark mode';
+    themeButton.setAttribute('aria-label', themeButton.title);
+  }
   for (const button of document.querySelectorAll('[data-basemap]')) {
     button.setAttribute('aria-pressed', String(!dark && button.dataset.basemap === basemapChoice));
   }
@@ -182,7 +196,19 @@ function readPalette() {
   for (const kind of ['tram', 'bus', 'train', 'bajs', 'walk', 'alt']) {
     palette[kind] = { fill: css.getPropertyValue(`--${kind}`).trim(), ink: css.getPropertyValue(`--${kind}-ink`).trim() };
   }
-  palette.pill = { fill: css.getPropertyValue('--bg').trim(), text: css.getPropertyValue('--text').trim(), shadow: css.getPropertyValue('--shadow').trim() };
+  palette.pin = {
+    bg: css.getPropertyValue('--pin-bg').trim(),
+    ink: css.getPropertyValue('--pin-ink').trim(),
+    emptyBg: css.getPropertyValue('--pin-empty-bg').trim(),
+    emptyInk: css.getPropertyValue('--pin-empty-ink').trim(),
+  };
+  palette.stopPill = {
+    tram: css.getPropertyValue('--pill-tram').trim(),
+    bus: css.getPropertyValue('--pill-bus').trim(),
+    bg: css.getPropertyValue('--pill-bg').trim(),
+    ink: css.getPropertyValue('--pill-ink').trim(),
+    muted: css.getPropertyValue('--pill-muted').trim(),
+  };
 }
 
 function webglSupported() {
@@ -201,6 +227,7 @@ const LocateControl = L.Control.extend({
     const button = L.DomUtil.create('button', 'map-btn');
     button.type = 'button';
     button.title = 'Show my location';
+    button.setAttribute('aria-label', 'Show my location');
     button.innerHTML = ICONS.locate;
     L.DomEvent.disableClickPropagation(button);
     L.DomEvent.on(button, 'click', () => map.locate({ setView: true, maxZoom: 16, enableHighAccuracy: true }));
@@ -228,10 +255,15 @@ const LayersControl = L.Control.extend({
         <h4>Map style</h4>
         <div class="chip-row">${styles}</div>
       </div>
-      <button type="button" class="map-btn" title="Map layers">${ICONS.layers}</button>`;
+      <button type="button" class="map-btn" title="Map layers" aria-label="Map layers" aria-expanded="false">${ICONS.layers}</button>`;
     L.DomEvent.disableClickPropagation(container);
     L.DomEvent.disableScrollPropagation(container);
-    container.querySelector('.map-btn').addEventListener('click', () => container.classList.toggle('open'));
+    const toggleBtn = container.querySelector('.map-btn');
+    const setOpen = (open) => {
+      container.classList.toggle('open', open);
+      toggleBtn.setAttribute('aria-expanded', String(open));
+    };
+    toggleBtn.addEventListener('click', () => setOpen(!container.classList.contains('open')));
     for (const chip of container.querySelectorAll('[data-layer]')) {
       chip.addEventListener('click', () => {
         const visible = toggleLayer(chip.dataset.layer);
@@ -243,7 +275,10 @@ const LayersControl = L.Control.extend({
     }
     // Any tap outside the panel closes it (map 'click' doesn't fire for taps on stations).
     document.addEventListener('pointerdown', (e) => {
-      if (!container.contains(e.target)) container.classList.remove('open');
+      if (!container.contains(e.target)) setOpen(false);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && container.classList.contains('open')) setOpen(false);
     });
     return container;
   },
@@ -273,6 +308,7 @@ function toggleLayer(kind) {
     if (stops.length) {
       layers[kind].addTo(map);
       keepDrawingOrder();
+      if ((kind === 'tram' || kind === 'bus') && map.getZoom() >= ZOOM_STOP_PILLS) showDepartures({ immediate: true });
     }
   } else {
     hiddenLayers.add(kind);
@@ -286,7 +322,7 @@ function toggleLayer(kind) {
 
 Promise.all([loadJson('data/stops.json'), loadJson('data/bajs.json')])
   .then(([stopsData, bajsData]) => init(stopsData.items, bajsData.items))
-  .catch((err) => alert(`Could not load station data: ${err.message}`));
+  .catch((err) => showNotice(`Could not load station data: ${err.message}`, 12000));
 
 async function loadJson(url) {
   const response = await fetch(url);
@@ -294,48 +330,97 @@ async function loadJson(url) {
   return response.json();
 }
 
+function makeBajsStation(station) {
+  const entry = { ...station, kind: 'bajs', latlng: L.latLng(station.lat, station.lon) };
+  entry.marker = new StationMarker(entry.latlng, { renderer: stationsRenderer, kind: 'bajs' })
+    .bindPopup(() => bajsPopup(entry));
+  return entry;
+}
+
+function rebuildPlaces() {
+  places = [...stops, ...bajsStations];
+  places.forEach((place, id) => { place.id = id; });
+}
+
 function init(stopItems, bajsItems) {
   stops = stopItems;
-  bajsStations = bajsItems.map((station) => ({ ...station, kind: 'bajs' }));
-  places = [...stops, ...bajsStations];
-  places.forEach((place, id) => {
-    place.id = id;
-    place.latlng = L.latLng(place.lat, place.lon);
-  });
-  groupPlatforms();
+  for (const stop of stops) {
+    stop.latlng = L.latLng(stop.lat, stop.lon);
+    stop.marker = new StationMarker(stop.latlng, { renderer: stationsRenderer, kind: stop.kind })
+      .bindPopup(() => stopPopup(stop));
+  }
+  bajsStations = bajsItems.map(makeBajsStation);
+  rebuildPlaces();
+  groupStopPlatforms(stops);
   markBusyBusStops();
 
-  for (const place of places) {
-    place.marker = new StationMarker(place.latlng, { renderer: stationsRenderer, kind: place.kind })
-      .bindPopup(() => (place.kind === 'bajs' ? bajsPopup(place) : stopPopup(place)));
-  }
   updateStationMarkers();
-  map.on('zoomend', updateStationMarkers);
-  map.on('moveend', showDepartures);
+  map.on('zoomend', () => {
+    updateStationMarkers();
+    showDepartures({ immediate: true });
+  });
+  map.on('moveend', () => showDepartures());
   for (const kind of ['bus', 'tram', 'train', 'bajs']) {
     if (!hiddenLayers.has(kind)) layers[kind].addTo(map);
   }
   keepDrawingOrder();
   showBikeCounts();
-  liveBajsStatus().catch(() => {});
-  setInterval(() => liveBajsStatus().catch(() => {}), BAJS_STATUS_MAX_AGE / 2);
+
+  if (!window.__ARTIFACT__) {
+    refreshBajsStations();
+    liveBajsStatus().catch(() => {});
+    setInterval(() => {
+      if (!document.hidden) liveBajsStatus({ force: true }).catch(() => {});
+    }, BAJS_STATUS_MAX_AGE);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        clearTimeout(departuresTimer);
+        departuresAbort?.abort();
+        return;
+      }
+      if (!bajsStatus || Date.now() - bajsStatus.loaded >= BAJS_STATUS_MAX_AGE) {
+        liveBajsStatus({ force: true }).catch(() => {});
+      }
+      if (map.getZoom() >= ZOOM_STOP_PILLS) showDepartures({ immediate: true });
+    });
+  }
 }
 
-// GTFS has one stop per platform. Platforms with the same name and kind close together
-// are one stop: zoomed out, its first platform (the lead) stands for all of them.
-function groupPlatforms() {
-  const leads = new Map();
-  for (const stop of stops) {
-    const key = `${stop.kind}|${stop.name}`;
-    const lead = leads.get(key);
-    if (lead && lead.latlng.distanceTo(stop.latlng) < SAME_STOP_METERS) {
-      stop.lead = lead;
-      lead.platforms.push(stop);
-    } else {
-      stop.lead = stop;
-      stop.platforms = [stop];
-      leads.set(key, stop);
-    }
+function bajsFingerprint(list) {
+  return list
+    .map((s) => `${s.stationId}|${s.name}|${s.lat}|${s.lon}|${s.capacity ?? ''}|${s.url || ''}`)
+    .sort()
+    .join('\n');
+}
+
+// Refresh the Bajs station list from GBFS so new or relocated stations appear without rebuilding data/.
+async function refreshBajsStations() {
+  try {
+    const response = await fetch(BAJS_INFO_URL);
+    if (!response.ok) return;
+    const data = await response.json();
+    const raw = data?.data?.stations;
+    if (!Array.isArray(raw) || !raw.length) return;
+    const fresh = raw
+      .filter((s) => s.station_id && Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lon)))
+      .map((s) => ({
+        stationId: String(s.station_id),
+        name: s.name || '',
+        number: s.short_name || '',
+        lat: Number(Number(s.lat).toFixed(6)),
+        lon: Number(Number(s.lon).toFixed(6)),
+        capacity: s.capacity ?? null,
+        url: s.rental_uris?.web || '',
+      }));
+    if (!fresh.length || bajsFingerprint(fresh) === bajsFingerprint(bajsStations)) return;
+    for (const old of bajsStations) layers.bajs.removeLayer(old.marker);
+    bajsStations = fresh.map(makeBajsStation);
+    rebuildPlaces();
+    shownTier = '';
+    updateStationMarkers();
+    showBikeCounts();
+  } catch {
+    // Keep the static fallback list from data/bajs.json.
   }
 }
 
@@ -378,32 +463,34 @@ function keepDrawingOrder() {
 }
 
 // Bajs stations are pins like in the Bajs app: a blue circle pinched to a short point at the
-// station, with the live number of free bikes on a light disc inside. Grey without bikes.
+// station, with the live number of free bikes inside. Grey without bikes or when not renting.
 const PIN = { radius: 15, point: 7, ring: 3, font: '600 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif' };
 const ZOOM_PILLS = 15; // from this zoom Bajs stations are pins
 const measureContext = document.createElement('canvas').getContext('2d');
 
 function bikesAt(station) {
-  return bajsStatus?.stations.get(station.stationId)?.num_bikes_available;
+  return pinBikeState(bajsStatus?.stations.get(station.stationId));
 }
 
 // Tram and bus stops show their next departure from ZOOM_STOP_PILLS: a pill with the line
 // and the minutes until it leaves (live from our MOTIS server), pinched to a point at the stop.
-const STOP_PILL = { height: 30, point: 7, ring: 3, corner: 9, padding: 9, gap: 5,
+const STOP_PILL = {
+  height: 30,
+  point: 7,
+  ring: 3,
+  corner: 9,
+  padding: 9,
+  gap: 5,
   line: '600 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
-  minutes: '400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif' };
-const DEPARTURES_MAX_AGE = 30000;
-const ZOOM_STOP_PILLS = 18; // closer in, the pills of a stop's platforms would overlap
-const STOP_SCHEMES = {
-  A: { tram: () => '#1c3f7a', bus: () => '#56606b' }, // dark ZET: navy trams, slate buses
-  C: { tram: (line) => TRAM_LINE_COLORS[line] || '#1c3f7a', bus: () => '#56606b' }, // a colour per tram line
+  minutes: '400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
 };
-const TRAM_LINE_COLORS = { 1: '#e03131', 2: '#f08c00', 3: '#2f9e44', 4: '#1971c2', 5: '#9c36b5', 6: '#c2255c', 7: '#0c8599',
-  8: '#5f3dc4', 9: '#e8590c', 11: '#2b8a3e', 12: '#364fc7', 13: '#a61e4d', 14: '#087f5b', 15: '#862e9c', 17: '#d9480f' };
-let stopScheme = 'A';
+const DEPARTURES_MAX_AGE = 30000;
+const STOP_TIMES_TTL = 25000;
+const STOP_TIMES_CONCURRENCY = 6;
+const ZOOM_STOP_PILLS = 18; // closer in, the pills of a stop's platforms would overlap
 
-function minutesText(minutes) {
-  return minutes <= 0 ? 'now' : `${minutes}'`;
+function liveMinutes(departureMs) {
+  return Math.round((departureMs - Date.now()) / 60000);
 }
 
 // The pill's width and height in px (the point adds STOP_PILL.point below it).
@@ -411,47 +498,154 @@ function stopPillSize(next) {
   measureContext.font = STOP_PILL.line;
   const line = measureContext.measureText(next.line).width;
   measureContext.font = STOP_PILL.minutes;
-  const minutes = measureContext.measureText(minutesText(next.minutes)).width;
+  const minutes = measureContext.measureText(minutesText(liveMinutes(next.departureMs))).width;
   return { width: STOP_PILL.padding * 2 + line + STOP_PILL.gap + minutes, height: STOP_PILL.height };
 }
 
-let departuresTimer = null;
+function drawRoundRect(ctx, x, y, w, h, r) {
+  if (ctx.roundRect) {
+    ctx.roundRect(x, y, w, h, r);
+    return;
+  }
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
 
-// Puts the next departure on every tram and bus stop in view, once zoomed in far enough.
-async function showDepartures() {
-  clearTimeout(departuresTimer);
-  if (map.getZoom() < ZOOM_STOP_PILLS) return;
-  departuresTimer = setTimeout(showDepartures, DEPARTURES_MAX_AGE);
-  const bounds = map.getBounds().pad(0.2);
-  const inView = stops.filter((stop) => (stop.kind === 'tram' || stop.kind === 'bus') && bounds.contains(stop.latlng));
-  if (!inView.length || inView.length > 150) return;
-  const unmatched = inView.filter((stop) => stop.motisId === undefined);
-  if (unmatched.length) {
-    const sw = bounds.getSouthWest();
-    const ne = bounds.getNorthEast();
-    const found = await fetch(`${MOTIS}/api/v1/map/stops?min=${sw.lat},${sw.lng}&max=${ne.lat},${ne.lng}`).then((r) => r.json()).catch(() => []);
-    for (const stop of unmatched) {
-      const mode = stop.kind.toUpperCase();
-      const nearestStop = found
-        .filter((f) => f.modes?.includes(mode))
-        .map((f) => ({ f, meters: stop.latlng.distanceTo([f.lat, f.lon]) }))
-        .sort((a, b) => a.meters - b.meters)[0];
-      stop.motisId = nearestStop && nearestStop.meters < 30 ? nearestStop.f.stopId : null;
+const stopTimesCache = new Map(); // motisId -> { fetchedAt, stopTimes }
+let departuresTimer = null;
+let departuresDebounce = null;
+let departuresAbort = null;
+
+async function runWithConcurrency(items, limit, worker) {
+  let index = 0;
+  async function next() {
+    while (index < items.length) {
+      const current = index++;
+      await worker(items[current]);
     }
   }
-  await Promise.all(inView.filter((stop) => stop.motisId).map(async (stop) => {
-    try {
-      const data = await fetch(`${MOTIS}/api/v1/stoptimes?stopId=${encodeURIComponent(stop.motisId)}&n=4`).then((r) => r.json());
-      const first = data.stopTimes.find((t) => t.mode === stop.kind.toUpperCase());
-      stop.marker.options.next = first && {
-        line: first.routeShortName,
-        minutes: Math.round((new Date(first.place.departure) - Date.now()) / 60000),
-      };
-    } catch {
-      stop.marker.options.next = null;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, next);
+  await Promise.all(runners);
+}
+
+async function lookupStopsByCoords(targetStops, bounds, signal) {
+  if (!targetStops.length) return;
+  const sw = bounds.getSouthWest();
+  const ne = bounds.getNorthEast();
+  let found;
+  try {
+    const response = await fetch(`${MOTIS}/api/v1/map/stops?min=${sw.lat},${sw.lng}&max=${ne.lat},${ne.lng}`, { signal });
+    if (!response.ok) return; // transient error: leave motisId undefined so it retries later
+    found = await response.json();
+    if (!Array.isArray(found)) return;
+  } catch {
+    return;
+  }
+  for (const stop of targetStops) {
+    const matches = found
+      .filter((f) => f.modes?.some((mode) => matchesStopKind(mode, stop.kind)))
+      .map((f) => ({ f, meters: stop.latlng.distanceTo([f.lat, f.lon]) }))
+      .filter(({ meters }) => meters < 30)
+      .sort((a, b) => {
+        const aName = a.f.name === stop.name ? 0 : 1;
+        const bName = b.f.name === stop.name ? 0 : 1;
+        return aName !== bName ? aName - bName : a.meters - b.meters;
+      });
+    stop.motisId = matches[0] ? matches[0].f.stopId : null;
+    stop.motisIdDirect = false;
+  }
+}
+
+async function resolveMotisIds(targetStops, bounds, signal) {
+  const needsLookup = [];
+  for (const stop of targetStops) {
+    if (stop.motisId !== undefined) continue;
+    const directId = motisStopIdFor(stop);
+    if (directId) {
+      stop.motisId = directId;
+      stop.motisIdDirect = true;
+    } else {
+      needsLookup.push(stop);
     }
-    stop.marker.redraw();
-  }));
+  }
+  if (needsLookup.length) await lookupStopsByCoords(needsLookup, bounds, signal);
+}
+
+async function fetchStopTimes(stop, signal) {
+  if (!stop.motisId) return null;
+  const cached = stopTimesCache.get(stop.motisId);
+  if (cached && Date.now() - cached.fetchedAt < STOP_TIMES_TTL) return cached.stopTimes;
+  const url = `${MOTIS}/api/v1/stoptimes?stopId=${encodeURIComponent(stop.motisId)}&n=6`;
+  const response = await fetch(url, { signal });
+  if ((response.status === 400 || response.status === 404) && stop.motisIdDirect) {
+    // Direct GTFS id didn't match MOTIS; fall back once to coordinate lookup around this stop.
+    stop.motisId = undefined;
+    stop.motisIdDirect = false;
+    const pad = 0.0005;
+    const around = L.latLngBounds([stop.lat - pad, stop.lon - pad], [stop.lat + pad, stop.lon + pad]);
+    await lookupStopsByCoords([stop], around, signal);
+    if (!stop.motisId) return null;
+    return fetchStopTimes(stop, signal);
+  }
+  if (!response.ok) throw new Error(`stoptimes HTTP ${response.status}`);
+  const data = await response.json();
+  const stopTimes = Array.isArray(data?.stopTimes) ? data.stopTimes : [];
+  stopTimesCache.set(stop.motisId, { fetchedAt: Date.now(), stopTimes });
+  return stopTimes;
+}
+
+// Puts the next departure on every visible tram and bus stop in view, once zoomed in far enough.
+function showDepartures({ immediate = false } = {}) {
+  clearTimeout(departuresTimer);
+  clearTimeout(departuresDebounce);
+  if (window.__ARTIFACT__ || document.hidden || map.getZoom() < ZOOM_STOP_PILLS) {
+    departuresAbort?.abort();
+    departuresAbort = null;
+    return;
+  }
+  const run = () => { loadDeparturesInView(); };
+  if (immediate) run();
+  else departuresDebounce = setTimeout(run, 200);
+}
+
+async function loadDeparturesInView() {
+  clearTimeout(departuresTimer);
+  if (window.__ARTIFACT__ || document.hidden || map.getZoom() < ZOOM_STOP_PILLS) return;
+  departuresAbort?.abort();
+  const controller = new AbortController();
+  departuresAbort = controller;
+  const { signal } = controller;
+  departuresTimer = setTimeout(() => showDepartures({ immediate: true }), DEPARTURES_MAX_AGE);
+
+  const bounds = map.getBounds().pad(0.2);
+  const inView = stops.filter((stop) => (
+    (stop.kind === 'tram' || stop.kind === 'bus')
+    && !hiddenLayers.has(stop.kind)
+    && (stop.departures || 0) > 0
+    && bounds.contains(stop.latlng)
+  ));
+  if (!inView.length || inView.length > 150) return;
+
+  await resolveMotisIds(inView, bounds, signal);
+  if (signal.aborted) return;
+
+  await runWithConcurrency(inView.filter((stop) => stop.motisId), STOP_TIMES_CONCURRENCY, async (stop) => {
+    if (signal.aborted) return;
+    try {
+      const stopTimes = await fetchStopTimes(stop, signal);
+      if (signal.aborted) return;
+      const first = parseStopDepartures(stopTimes, stop.kind, { limit: 1 })[0];
+      stop.marker.options.next = first || null;
+      stop.marker.redraw();
+    } catch {
+      // Keep the previous pill or plain icon on transient failure.
+    }
+  });
 }
 
 // The pin's circle radius (wider for 3-digit counts) and the distance from its point to the circle's centre, in px.
@@ -463,10 +657,13 @@ function pinSize(bikes) {
 }
 
 // A station marker on the shared canvas: a rounded square for trams, buses and trains
-// with the vehicle's icon once it is big enough to read, and the pill for Bajs.
+// with the vehicle's icon once it is big enough to read, and a pin/pill when zoomed in.
 const StationMarker = L.CircleMarker.extend({
   _pill() {
-    return this.options.pill === true && (this.options.kind === 'bajs' || Boolean(this.options.next));
+    if (this.options.pill !== true) return false;
+    if (this.options.kind === 'bajs') return true;
+    const next = this.options.next;
+    return Boolean(next && next.departureMs >= Date.now() - 90000);
   },
 
   // Half the width and the full height above the station point, in px.
@@ -481,14 +678,14 @@ const StationMarker = L.CircleMarker.extend({
 
   _updateBounds() {
     if (!this._pill()) return L.CircleMarker.prototype._updateBounds.call(this);
-    const { half, top } = this._extent(this.options.bikes ?? 99);
+    const { half, top } = this._extent(this.options.bikeState?.count ?? 99);
     const pad = this._clickTolerance() + 4;
     this._pxBounds = L.bounds(this._point.subtract([half + pad, top + pad]), this._point.add([half + pad, pad]));
   },
 
   _containsPoint(point) {
     if (!this._pill()) return L.CircleMarker.prototype._containsPoint.call(this, point);
-    const { half, top } = this._extent(this.options.bikes);
+    const { half, top } = this._extent(this.options.bikeState?.count);
     const pad = this._clickTolerance();
     return Math.abs(point.x - this._point.x) <= half + pad && point.y >= this._point.y - top - pad && point.y <= this._point.y + pad;
   },
@@ -501,10 +698,8 @@ const StationMarker = L.CircleMarker.extend({
     const top = bottom - height;
     const half = 7; // half the width of the point where it leaves the pill
     ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.bezierCurveTo(x - 1, bottom + 1, x - half + 3, bottom, x - half, bottom);
-    ctx.roundRect(left, top, width, height, STOP_PILL.corner);
-    ctx.fillStyle = STOP_SCHEMES[stopScheme][kind](next.line);
+    drawRoundRect(ctx, left, top, width, height, STOP_PILL.corner);
+    ctx.fillStyle = palette.stopPill[kind];
     ctx.fill();
     ctx.beginPath();
     ctx.moveTo(x - half, bottom);
@@ -515,24 +710,25 @@ const StationMarker = L.CircleMarker.extend({
     ctx.fill();
     const ring = STOP_PILL.ring;
     ctx.beginPath();
-    ctx.roundRect(left + ring, top + ring, width - ring * 2, height - ring * 2, STOP_PILL.corner - ring);
-    ctx.fillStyle = '#f4f6f8';
+    drawRoundRect(ctx, left + ring, top + ring, width - ring * 2, height - ring * 2, STOP_PILL.corner - ring);
+    ctx.fillStyle = palette.stopPill.bg;
     ctx.fill();
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
     const cy = top + height / 2 + 0.5;
     ctx.font = STOP_PILL.line;
-    ctx.fillStyle = '#111';
+    ctx.fillStyle = palette.stopPill.ink;
     ctx.fillText(next.line, left + STOP_PILL.padding, cy);
     const lineWidth = ctx.measureText(next.line).width;
     ctx.font = STOP_PILL.minutes;
-    ctx.fillStyle = '#495057';
-    ctx.fillText(minutesText(next.minutes), left + STOP_PILL.padding + lineWidth + STOP_PILL.gap, cy);
+    ctx.fillStyle = palette.stopPill.muted;
+    ctx.fillText(minutesText(liveMinutes(next.departureMs)), left + STOP_PILL.padding + lineWidth + STOP_PILL.gap, cy);
   },
 
   _drawPill(ctx, x, y) {
     if (this.options.kind !== 'bajs') return this._drawStopPill(ctx, x, y);
-    const { bikes } = this.options;
+    const bikeState = this.options.bikeState || { count: undefined, empty: false };
+    const { count: bikes, empty } = bikeState;
     const { radius, reach } = pinSize(bikes);
     const cy = y - reach;
     const side = (40 * Math.PI) / 180; // where the pinched sides leave the circle, from straight down
@@ -542,7 +738,6 @@ const StationMarker = L.CircleMarker.extend({
     const along = 5; // the sides leave the circle along its tangent, so it keeps its full size
     const tx = along * Math.cos(side);
     const ty = along * Math.sin(side);
-    const empty = !(bikes > 0);
     ctx.beginPath();
     ctx.moveTo(x, y);
     ctx.bezierCurveTo(x - 1, pinch, x - joinX + tx, joinY + ty, x - joinX, joinY);
@@ -552,13 +747,13 @@ const StationMarker = L.CircleMarker.extend({
     ctx.fill();
     ctx.beginPath();
     ctx.arc(x, cy, radius - PIN.ring, 0, Math.PI * 2);
-    ctx.fillStyle = empty ? '#f1f3f5' : '#e7f0fd';
+    ctx.fillStyle = empty ? palette.pin.emptyBg : palette.pin.bg;
     ctx.fill();
     if (bikes !== undefined) {
       ctx.font = PIN.font;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = empty ? '#868e96' : '#111';
+      ctx.fillStyle = empty ? palette.pin.emptyInk : palette.pin.ink;
       ctx.fillText(String(bikes), x, cy + 0.5);
     }
   },
@@ -580,8 +775,7 @@ const StationMarker = L.CircleMarker.extend({
     ctx.fillStyle = palette[kind].fill;
     ctx.beginPath();
     if (kind === 'bajs') ctx.arc(x, y, r, 0, Math.PI * 2);
-    else if (ctx.roundRect) ctx.roundRect(x - r, y - r, r * 2, r * 2, r * 0.55);
-    else ctx.rect(x - r, y - r, r * 2, r * 2);
+    else drawRoundRect(ctx, x - r, y - r, r * 2, r * 2, r * 0.55);
     ctx.fill();
     if (r * 2 >= MIN_ICON_SIZE && kind !== 'bajs') {
       const scale = (r * 1.45) / 24;
@@ -602,9 +796,11 @@ const StationMarker = L.CircleMarker.extend({
 // Zoomed out, a stop's marker stands for all its platforms, so its popup lists them all.
 function stopPopup(stop) {
   const platforms = map.getZoom() < ZOOM_ALL_STOPS && stop.platforms ? stop.platforms : [stop];
+  const liveBlock = window.__ARTIFACT__ ? '' : `<div class="live-departures" data-stop-id="${stop.id}"></div>`;
   return `<div class="popup">
     <h3>${esc(stop.name)}</h3>
     <div class="sub">${KIND_LABEL[stop.kind]}</div>
+    ${liveBlock}
     ${directionList(stop.kind, platforms)}
     <h4>Nearest Bajs stations</h4>
     ${placeList(nearest(stop.latlng, bajsStations, NEARBY_BAJS))}
@@ -689,22 +885,105 @@ function legend(kind, label) {
   return `<span class="dot kind-${kind}"></span>${label}`;
 }
 
+function formatLiveDepTime(departureMs) {
+  const minutes = liveMinutes(departureMs);
+  if (minutes <= 60) return minutesText(minutes);
+  return clockFormat.format(new Date(departureMs));
+}
+
+function formatLiveDelay(delayMinutes) {
+  if (!delayMinutes) return '';
+  if (delayMinutes > 0) return ` <span class="late">+${delayMinutes}'</span>`;
+  return ` <span class="early">${delayMinutes}'</span>`;
+}
+
+async function loadPopupDepartures(container, stop, signal) {
+  if (!stop) {
+    container.remove();
+    return;
+  }
+  const platforms = stop.kind === 'train' || map.getZoom() >= ZOOM_ALL_STOPS || !stop.platforms?.length
+    ? [stop]
+    : [...stop.platforms]
+      .filter((p) => (p.departures || 0) > 0)
+      .sort((a, b) => (b.departures || 0) - (a.departures || 0))
+      .slice(0, 6);
+  if (!platforms.length) {
+    container.remove();
+    return;
+  }
+  container.innerHTML = '<div class="muted">Checking departures…</div>';
+
+  const pad = 0.004;
+  const lats = platforms.map((p) => p.lat);
+  const lons = platforms.map((p) => p.lon);
+  const bounds = L.latLngBounds(
+    [Math.min(...lats) - pad, Math.min(...lons) - pad],
+    [Math.max(...lats) + pad, Math.max(...lons) + pad],
+  );
+  await resolveMotisIds(platforms, bounds, signal);
+  if (signal.aborted) return;
+
+  const settled = await Promise.allSettled(
+    platforms.filter((p) => p.motisId).map(async (p) => {
+      const stopTimes = await fetchStopTimes(p, signal);
+      return parseStopDepartures(stopTimes, p.kind, { limit: 6 });
+    }),
+  );
+  if (signal.aborted) return;
+
+  const seen = new Set();
+  const merged = [];
+  for (const result of settled) {
+    if (result.status !== 'fulfilled') continue;
+    for (const dep of result.value) {
+      const key = `${dep.line}|${dep.headsign}|${dep.departureMs}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(dep);
+    }
+  }
+  merged.sort((a, b) => a.departureMs - b.departureMs);
+  const top = merged.slice(0, 5);
+  if (!top.length) {
+    container.remove();
+    return;
+  }
+  const rows = top.map((dep) => `
+    <li>
+      ${badge(dep.line, stop.kind)}
+      <span class="live-dep-headsign">${dep.headsign ? `→ ${esc(dep.headsign)}` : ''}</span>
+      <span class="live-dep-time">${formatLiveDepTime(dep.departureMs)}${formatLiveDelay(dep.delayMinutes)}</span>
+    </li>`).join('');
+  container.innerHTML = `<h4>Next departures</h4><ul class="live-dep-list">${rows}</ul>`;
+}
+
 // Tapping a place in a popup list jumps to that place and opens its popup.
-// A Bajs station's popup gets its live bike count.
+// Popups also load live Bajs counts and live stop departures.
 map.on('popupopen', (e) => {
   const element = e.popup.getElement();
+  const controller = new AbortController();
+  e.popup.once('remove', () => controller.abort());
+
   for (const button of element.querySelectorAll('[data-place]')) {
     button.addEventListener('click', () => showPlace(places[button.dataset.place]));
   }
   const live = element.querySelector('.live-bikes');
   if (live) {
     liveBajsStatus()
-      .then((stations) => { live.textContent = bikesText(stations.get(live.dataset.station)) || 'No live bike count'; })
+      .then((stations) => {
+        if (!controller.signal.aborted) live.textContent = bikesText(stations.get(live.dataset.station)) || 'No live bike count';
+      })
       .catch(() => live.remove());
+  }
+  const liveDeps = element.querySelector('.live-departures');
+  if (liveDeps && !window.__ARTIFACT__) {
+    loadPopupDepartures(liveDeps, places[Number(liveDeps.dataset.stopId)], controller.signal).catch(() => liveDeps.remove());
   }
 });
 
 function showPlace(place) {
+  if (!place) return;
   map.setView(place.latlng, Math.max(map.getZoom(), ZOOM_ALL_STOPS));
   const content = place.kind === 'bajs' ? bajsPopup(place) : stopPopup(place);
   L.popup().setLatLng(place.latlng).setContent(content).openOn(map);
@@ -724,13 +1003,15 @@ map.on('locationfound', (e) => {
   myMarker.setLatLng(e.latlng).bindPopup(myLocationPopup(e.latlng)).openPopup();
 });
 
-map.on('locationerror', (e) => alert(`Location unavailable: ${e.message}`));
+map.on('locationerror', (e) => showNotice(`Location unavailable: ${e.message}`));
 
 // Live Bajs bikes -------------------------------------------------------------
 
-// Station id -> GBFS station status; reloaded when older than a minute.
-function liveBajsStatus() {
-  if (bajsStatus && Date.now() - bajsStatus.loaded < BAJS_STATUS_MAX_AGE) return Promise.resolve(bajsStatus.stations);
+// Station id -> GBFS station status; reloaded when older than a minute (or when forced).
+function liveBajsStatus({ force = false } = {}) {
+  if (!force && bajsStatus && Date.now() - bajsStatus.loaded < BAJS_STATUS_MAX_AGE) {
+    return Promise.resolve(bajsStatus.stations);
+  }
   bajsStatusRequest ??= fetch(BAJS_STATUS_URL)
     .then((response) => {
       if (!response.ok) throw new Error(`Bajs status: HTTP ${response.status}`);
@@ -749,16 +1030,9 @@ function liveBajsStatus() {
 function showBikeCounts() {
   for (const station of bajsStations) {
     if (!station.marker) continue;
-    station.marker.options.bikes = bikesAt(station);
+    station.marker.options.bikeState = bikesAt(station);
     station.marker.redraw();
   }
-}
-
-function bikesText(status) {
-  if (!status) return '';
-  if (!status.is_renting) return 'Not renting right now';
-  const bikes = status.num_bikes_available;
-  return `${bikes} ${bikes === 1 ? 'bike' : 'bikes'} available now`;
 }
 
 // Helpers --------------------------------------------------------------------
@@ -784,16 +1058,6 @@ function nearestStops(latlng) {
     .slice(0, NEARBY_STOPS);
 }
 
-function formatDistance(meters) {
-  return meters < 1000 ? `${Math.round(meters / 10) * 10} m` : `${(meters / 1000).toFixed(1)} km`;
-}
-
-function distanceClass(meters) {
-  if (meters <= NEAR_METERS) return 'near';
-  if (meters <= MID_METERS) return 'mid';
-  return 'far';
-}
-
 function readSetting(key, fallback) {
   try {
     return JSON.parse(localStorage.getItem(key)) ?? fallback;
@@ -808,8 +1072,4 @@ function saveSetting(key, value) {
   } catch {
     // Private browsing can block storage; settings just won't be remembered.
   }
-}
-
-function esc(text) {
-  return String(text).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }

@@ -1,0 +1,8 @@
+{
+  "name": "Zagreb: Bajs + ZET",
+  "short_name": "bajsikl",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1971c2"
+}
