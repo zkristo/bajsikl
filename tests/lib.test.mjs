@@ -75,11 +75,12 @@ test('pinBikeState and bikesText distinguish offline, non-renting, empty, and av
   assert.equal(lib.bikesText({ is_renting: true, num_bikes_available: 5 }), '5 bikes available now');
 });
 
-test('motisStopIdFor builds prefixed IDs for ZET and HZPP', () => {
-  assert.equal(lib.motisStopIdFor({ kind: 'tram', stopId: '101' }), 'zet_101');
-  assert.equal(lib.motisStopIdFor({ kind: 'bus', stopId: '202' }), 'zet_202');
-  assert.equal(lib.motisStopIdFor({ kind: 'train', stopId: '74101' }), 'hzpp_74101');
-  assert.equal(lib.motisStopIdFor({ kind: 'tram' }), undefined);
+test('motisStopIdFor skips Transitous and builds prefixed IDs for self-hosted MOTIS', () => {
+  assert.equal(lib.motisStopIdFor({ kind: 'tram', stopId: '101' }), undefined);
+  assert.equal(lib.motisStopIdFor({ kind: 'tram', stopId: '101' }, 'https://bajsikl.duckdns.org'), 'zet_101');
+  assert.equal(lib.motisStopIdFor({ kind: 'bus', stopId: '202' }, 'https://bajsikl.duckdns.org'), 'zet_202');
+  assert.equal(lib.motisStopIdFor({ kind: 'train', stopId: '74101' }, 'https://bajsikl.duckdns.org'), 'hzpp_74101');
+  assert.equal(lib.motisStopIdFor({ kind: 'tram' }, 'https://bajsikl.duckdns.org'), undefined);
 });
 
 test('parseStopDepartures handles tram/bus/train modes, delays, and skips missing/past departures', () => {

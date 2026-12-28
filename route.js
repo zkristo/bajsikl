@@ -1,4 +1,4 @@
-// Route planning with our own MOTIS server (see server/): walk + Bajs + ZET/HŽ.
+// Route planning with Transitous (https://transitous.org): walk + Bajs + ZET/HŽ.
 // Loaded after lib.js and app.js; uses map, palette, places, bajsStations, liveBajsStatus and lib.js helpers.
 
 const MAX_DIRECT_SECONDS = 3600; // the 30 min default hides most "Bajs all the way" trips
@@ -494,7 +494,7 @@ async function bajsItinerary(from, to, { targetMs = null, arriveBy = false, futu
 
 // Fetch the cycle-friendly ride directly (no 830 KB index.json); fall back to MOTIS BIKE on error or > 10 km.
 async function tableOrMotisRide(start, end, signal) {
-  if (beelineMeters(start.lat, start.lon, end.lat, end.lon) <= BAJS_MAX_RIDE_BEELINE_METERS) {
+  if (BAJS_RIDES && beelineMeters(start.lat, start.lon, end.lat, end.lon) <= BAJS_MAX_RIDE_BEELINE_METERS) {
     try {
       const ride = await fetchJson(`${BAJS_RIDES}/${encodeURIComponent(start.stationId)}/${encodeURIComponent(end.stationId)}.json`, signal);
       return {

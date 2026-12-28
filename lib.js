@@ -1,11 +1,11 @@
 // Shared configuration and pure helpers for app.js, route.js and Node unit tests.
 // Classic script so both index.html and tools/build_artifact.py load it without bundling.
 
-const MOTIS = 'https://bajsikl.duckdns.org';
+const MOTIS = 'https://api.transitous.org';
 const BAJS_PROVIDER = 'hr-bajs';
 const BAJS_STATUS_URL = 'https://gbfs.nextbike.net/maps/gbfs/v2/nextbike_hd/en/station_status.json';
 const BAJS_INFO_URL = 'https://gbfs.nextbike.net/maps/gbfs/v2/nextbike_hd/en/station_information.json';
-const BAJS_RIDES = `${MOTIS}/rides`;
+const BAJS_RIDES = ''; // disabled while using Transitous; set to https://bajsikl.duckdns.org/rides when self-hosting
 const BAJS_STATUS_MAX_AGE = 60000;
 const BAJS_SAME_STATION_METERS = 30;
 const BAJS_SKIP_TOLERANCE_METERS = 150;
@@ -125,8 +125,8 @@ function bikesText(status) {
   return `${bikes} ${bikes === 1 ? 'bike' : 'bikes'} available now`;
 }
 
-function motisStopIdFor(stop) {
-  if (!stop?.stopId) return undefined;
+function motisStopIdFor(stop, base = MOTIS) {
+  if (!stop?.stopId || base.includes('transitous.org')) return undefined;
   return `${stop.kind === 'train' ? 'hzpp' : 'zet'}_${stop.stopId}`;
 }
 

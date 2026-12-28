@@ -22,7 +22,7 @@
     'https://tiles.openfreemap.org/styles/positron': 'style-positron',
     'https://tiles.openfreemap.org/styles/dark': 'style-dark',
   };
-  const routeApiRe = /^https:\/\/bajsikl\.duckdns\.org\/api\/(?:v6\/plan|v1\/(?:reverse-)?geocode)/;
+  const routeApiRe = /^https:\/\/(?:api\.transitous\.org|bajsikl\.duckdns\.org)\/api\/(?:v6\/plan|v1\/(?:reverse-)?geocode)/;
   const realFetch = window.fetch.bind(window);
   let routeWarned = false;
   window.fetch = (input, init) => {

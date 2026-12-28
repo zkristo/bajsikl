@@ -34,21 +34,20 @@ label to switch. The panel at the bottom shows the chosen route; swipe it up (or
 step-by-step directions and clickable alternative departures of the same route, down to minimise it
 again.
 
-Routes come from our own [MOTIS](https://github.com/motis-project/motis) server at
-`bajsikl.duckdns.org` (set up in [`server/`](server/)), the same software Transitous runs. Only Bajs
-is allowed as a rental system.
+Routes and live departures currently come from [Transitous](https://transitous.org)
+(`api.transitous.org`), which runs [MOTIS](https://github.com/motis-project/motis). Only Bajs is
+allowed as a rental system. (`server/` remains in the repo for self-hosting MOTIS and the BRouter
+cycle-friendly ride table at `bajsikl.duckdns.org`.)
 MOTIS uses live ZET delays and Bajs availability, but its Bajs routing sometimes skips nearby
 stations and rides along the quickest streets, ignoring cycle tracks and signed cycle routes. So
 the app also plans the Bajs option itself: it compares actual MOTIS walking time across the top
 2–3 straight-line nearest usable stations at each end (avoiding railway or Sava river barriers),
-fetches the cycle-friendly ride directly from `/rides/<from>/<to>.json` (made with
-[BRouter](https://brouter.de), which prefers cycle tracks, at about 13.5 km/h on the flat), and
-falls back to MOTIS if a pair isn't in the table. MOTIS's own Bajs options that detour more than
-150 m past a closer usable station are dropped, as are its Bajs-only options when the ride comes
-from the cycle table and the Bajs option when walking is as quick. For trips more than 15 minutes
-in the future, current live bike counts are ignored (with a note that availability is live-only).
-Options that combine Bajs with public transport still come from MOTIS, with its street-biased
-rides.
+fetches the cycle-friendly ride from `BAJS_RIDES` when a self-hosted ride table is configured, and
+otherwise routes the ride with MOTIS. MOTIS's own Bajs options that detour more than 150 m past a
+closer usable station are dropped, as are its Bajs-only options when the ride comes from the cycle
+table and the Bajs option when walking is as quick. For trips more than 15 minutes in the future,
+current live bike counts are ignored (with a note that availability is live-only).
+Options that combine Bajs with public transport still come from Transitous/MOTIS.
 
 ## Run
 

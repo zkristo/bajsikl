@@ -98,7 +98,7 @@ const hiddenLayers = new Set(readSetting('hiddenLayers', []));
 
 const map = L.map('map', { zoomControl: false, maxZoom: 19 }).setView(ZAGREB_CENTER, 14);
 map.attributionControl.setPrefix(false);
-map.attributionControl.addAttribution('Data: ZET, HŽPP, Bajs | Routes: <a href="https://github.com/motis-project/motis">MOTIS</a> | <a href="https://github.com/zkristo/bajsikl">bajsikl</a>');
+map.attributionControl.addAttribution('Data: ZET, HŽPP, Bajs | Routes: <a href="https://transitous.org/sources/">Transitous</a> | <a href="https://github.com/zkristo/bajsikl">bajsikl</a>');
 
 // All stations share one canvas: stacked canvases would swallow each other's taps.
 // A larger tolerance makes the small markers easier to tap on a phone.
@@ -484,9 +484,9 @@ const STOP_PILL = {
   line: '600 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
   minutes: '400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
 };
-const DEPARTURES_MAX_AGE = 30000;
-const STOP_TIMES_TTL = 25000;
-const STOP_TIMES_CONCURRENCY = 6;
+const DEPARTURES_MAX_AGE = 60000;
+const STOP_TIMES_TTL = 50000;
+const STOP_TIMES_CONCURRENCY = 4;
 const ZOOM_STOP_PILLS = 18; // closer in, the pills of a stop's platforms would overlap
 
 function liveMinutes(departureMs) {
